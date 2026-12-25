@@ -1,83 +1,67 @@
-/**
- * Custom error classes and error handling utilities for whisper-node
- */
-
+/** Base class of every error thrown by this package. `code` identifies the failure. */
 export class WhisperNodeError extends Error {
-  constructor(message: string, public readonly code?: string) {
-    super(message);
-    this.name = 'WhisperNodeError';
+  constructor(message: string, public readonly code?: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "WhisperNodeError";
   }
 }
 
 export class ValidationError extends WhisperNodeError {
   constructor(message: string) {
-    super(message, 'VALIDATION_ERROR');
-    this.name = 'ValidationError';
+    super(message, "VALIDATION_ERROR");
+    this.name = "ValidationError";
   }
 }
 
 export class SecurityError extends WhisperNodeError {
   constructor(message: string) {
-    super(message, 'SECURITY_ERROR');
-    this.name = 'SecurityError';
+    super(message, "SECURITY_ERROR");
+    this.name = "SecurityError";
   }
 }
 
 export class FileNotFoundError extends WhisperNodeError {
   constructor(filePath: string) {
-    super(`File not found: ${filePath}`, 'FILE_NOT_FOUND');
-    this.name = 'FileNotFoundError';
+    super(`File not found: ${filePath}`, "FILE_NOT_FOUND");
+    this.name = "FileNotFoundError";
   }
 }
 
 export class ModelNotFoundError extends WhisperNodeError {
   constructor(modelName: string) {
-    super(`Model not found: ${modelName}. Run 'npx whisper-node download' to fetch models.`, 'MODEL_NOT_FOUND');
-    this.name = 'ModelNotFoundError';
+    super(`Model not found: ${modelName}. Run 'npx whisper-node download' to fetch models.`, "MODEL_NOT_FOUND");
+    this.name = "ModelNotFoundError";
   }
 }
 
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
- * Safely execute an async operation with proper error handling
- * @param operation The async operation to execute
- * @param errorMessage Custom error message prefix
- * @returns Promise that resolves to the operation result or rejects with a WhisperNodeError
+ * Wrap a failure in WhisperNodeError. The original stays available as `cause`, and its `code`
+ * is kept when it names a failure (`ERR_FFMPEG_NOT_FOUND`); numeric process exit codes are not.
  */
-export async function safeAsync<T>(
-  operation: () => Promise<T>,
-  errorMessage: string
-): Promise<T> {
+export function wrapError(error: unknown, context?: string): WhisperNodeError {
+  const message = errorMessage(error);
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return new WhisperNodeError(
+    context ? `${context}: ${message}` : message,
+    typeof code === "string" ? code : undefined,
+    { cause: error },
+  );
+}
+
+/** Keep errors thrown by this package as they are and wrap anything else. */
+export function toWhisperNodeError(error: unknown, context?: string): WhisperNodeError {
+  return error instanceof WhisperNodeError ? error : wrapError(error, context);
+}
+
+/** Await `operation`, prefixing the message of any failure with `context`. */
+export async function withErrorContext<T>(operation: Promise<T>, context: string): Promise<T> {
   try {
-    return await operation();
+    return await operation;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new WhisperNodeError(`${errorMessage}: ${message}`);
+    throw wrapError(error, context);
   }
-}
-
-/**
- * Safely execute a synchronous operation with proper error handling
- * @param operation The sync operation to execute
- * @param errorMessage Custom error message prefix
- * @returns The operation result or throws a WhisperNodeError
- */
-export function safeSync<T>(
-  operation: () => T,
-  errorMessage: string
-): T {
-  try {
-    return operation();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new WhisperNodeError(`${errorMessage}: ${message}`);
-  }
-}
-
-/**
- * Check if an error is a known whisper-node error type
- * @param error The error to check
- * @returns True if it's a WhisperNodeError or subclass
- */
-export function isWhisperNodeError(error: unknown): error is WhisperNodeError {
-  return error instanceof WhisperNodeError;
 }

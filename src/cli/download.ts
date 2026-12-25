@@ -5,30 +5,32 @@ import { question } from "../../packages/prompt";
 import { downloadFile } from "../../packages/download";
 import { DEFAULT_MODEL, NETWORK_CONSTANTS } from "../config/constants";
 import { modelsPath } from "../config/runtime";
-import { MODELS_LIST as MODEL_MAP } from "../core/whisper";
-import loadConfig from "../config/config";
+import { loadConfig } from "../config/config";
+import { MODELS_LIST } from "../core/models";
+import { errorMessage } from "../utils/errors";
 import { createLogger } from "../utils/logger";
 
 const logger = createLogger("download");
-const MODELS_LIST = Object.keys(MODEL_MAP);
+type ModelName = keyof typeof MODELS_LIST;
+const isModelName = (name: string): name is ModelName => Object.hasOwn(MODELS_LIST, name);
 
-async function askModel(): Promise<string | null> {
+async function askModel(): Promise<ModelName | null> {
   while (true) {
     const answer = await question(
       "\n[whisper-node] Enter model name (e.g. 'base.en') or 'cancel' to exit\n(ENTER for base.en): ",
     );
     if (answer.toLowerCase() === "cancel") return null;
     if (!answer) return DEFAULT_MODEL;
-    if (MODELS_LIST.includes(answer)) return answer;
-    logger.warn("Invalid model name", { answer, availableModels: MODELS_LIST });
+    if (isModelName(answer)) return answer;
+    logger.warn("Invalid model name", { answer, availableModels: Object.keys(MODELS_LIST) });
   }
 }
 
 export default async function downloadModel(): Promise<void> {
   const configured = loadConfig().modelName;
-  const modelName = configured && MODELS_LIST.includes(configured) ? configured : await askModel();
+  const modelName = configured && isModelName(configured) ? configured : await askModel();
   if (!modelName) return;
-  const fileName = MODEL_MAP[modelName as keyof typeof MODEL_MAP];
+  const fileName = MODELS_LIST[modelName];
   const outPath = path.join(modelsPath(), fileName);
   const url = `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${fileName}`;
   logger.info("Starting model download", { modelName, outPath });
@@ -41,7 +43,7 @@ export default async function downloadModel(): Promise<void> {
 
 if (require.main === module) {
   downloadModel().catch(error => {
-    logger.error("Download model failed", { error: error instanceof Error ? error.message : String(error) });
+    logger.error("Download model failed", { error: errorMessage(error) });
     process.exitCode = 1;
   });
 }

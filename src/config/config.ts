@@ -1,105 +1,64 @@
 import fs from "fs";
 import path from "path";
-import { IFlagTypes } from "../core/whisper";
-import { IShellOptions } from "../infra/shell";
+import type { IFlagTypes } from "../core/flags";
+import type { IShellOptions } from "../infra/shell";
+import { errorMessage } from "../utils/errors";
 import { createLogger } from "../utils/logger";
 import { hasParentSegment } from "../utils/paths";
 
-const logger = createLogger('config');
+const logger = createLogger("config");
 
 export type IWhisperConfig = {
   modelName?: string;
   modelPath?: string;
   whisperOptions?: IFlagTypes;
-  shellOptions?: Partial<IShellOptions>;
+  shellOptions?: IShellOptions;
 };
 
-const DEFAULT_CONFIG_BASENAMES = [
-  "whisper-node.config.json",
-  "whisper.config.json",
-];
+const DEFAULT_CONFIG_BASENAMES = ["whisper-node.config.json", "whisper.config.json"];
+const MAX_CONFIG_LENGTH = 100_000;
+const MAX_PATH_LENGTH = 1000;
+const MAX_MODEL_NAME_LENGTH = 100;
 
-function findConfigPath(): string | null {
+function findConfigPath(): string | undefined {
   const fromEnv = process.env.WHISPER_NODE_CONFIG;
   if (fromEnv) {
-    try {
-      const normalized = path.normalize(fromEnv);
-      // Enhanced path traversal protection
-      if (hasParentSegment(normalized) || !normalized.endsWith('.json')) {
-        logger.warn("Invalid config path in WHISPER_NODE_CONFIG", { path: fromEnv, reason: "path traversal or invalid extension" });
-        return null;
-      }
-      
-      const p = path.resolve(normalized);
-      // Additional security: ensure it's within reasonable bounds
-      if (p.length > 1000) {
-        logger.warn("Config path too long, ignoring", { pathLength: p.length });
-        return null;
-      }
-      
-      if (fs.existsSync(p)) return p;
-    } catch (err) {
-      logger.warn("Error processing config path", { path: fromEnv, error: err });
+    const file = path.resolve(fromEnv);
+    if (hasParentSegment(fromEnv) || !file.endsWith(".json") || file.length > MAX_PATH_LENGTH) {
+      logger.warn("Invalid config path in WHISPER_NODE_CONFIG", { path: fromEnv, reason: "path traversal, length or extension" });
+      return undefined;
     }
+    if (fs.existsSync(file)) return file;
   }
-
-  const cwd = process.cwd();
-  for (const base of DEFAULT_CONFIG_BASENAMES) {
-    const p = path.join(cwd, base);
-    if (fs.existsSync(p)) return p;
-  }
-  return null;
+  return DEFAULT_CONFIG_BASENAMES.map(name => path.resolve(name)).find(file => fs.existsSync(file));
 }
 
+const isObject = (value: unknown): value is object => typeof value === "object" && value !== null;
+
+/** Read the optional JSON configuration file. Invalid files or values are ignored with a warning. */
 export function loadConfig(): IWhisperConfig {
   const configPath = findConfigPath();
   if (!configPath) return {};
-  
   try {
     const raw = fs.readFileSync(configPath, "utf8");
-    
-    // Validate file size to prevent DoS
-    if (raw.length > 100000) { // 100KB limit
-      logger.warn("Config file too large, ignoring", { fileSize: raw.length, limit: 100000 });
+    if (raw.length > MAX_CONFIG_LENGTH) {
+      logger.warn("Config file too large, ignoring", { fileSize: raw.length, limit: MAX_CONFIG_LENGTH });
       return {};
     }
-    
     const json = JSON.parse(raw);
-    const cfg: IWhisperConfig = {};
-
-    // Validate and sanitize config values
-    if (typeof json.modelName === "string" && json.modelName.length < 100) {
-      cfg.modelName = json.modelName.trim();
+    const config: IWhisperConfig = {};
+    if (typeof json.modelName === "string" && json.modelName.length < MAX_MODEL_NAME_LENGTH) {
+      config.modelName = json.modelName.trim();
     }
-    
-    if (typeof json.modelPath === "string" && json.modelPath.length < 1000) {
-      // Basic path validation
-      const normalized = path.normalize(json.modelPath);
-      if (!hasParentSegment(normalized)) {
-        cfg.modelPath = normalized;
-      } else {
-        logger.warn("Invalid modelPath in config, ignoring", { modelPath: json.modelPath });
-      }
+    if (typeof json.modelPath === "string" && json.modelPath.length < MAX_PATH_LENGTH) {
+      if (hasParentSegment(json.modelPath)) logger.warn("Invalid modelPath in config, ignoring", { modelPath: json.modelPath });
+      else config.modelPath = path.normalize(json.modelPath);
     }
-    
-    if (typeof json.whisperOptions === "object" && json.whisperOptions !== null) {
-      cfg.whisperOptions = json.whisperOptions;
-    }
-    
-    if (typeof json.shellOptions === "object" && json.shellOptions !== null) {
-      cfg.shellOptions = json.shellOptions;
-    }
-
-    return cfg;
-  } catch (err) {
-    logger.warn("Failed to parse config", { 
-      configPath, 
-      error: err instanceof Error ? err.message : 'Unknown error' 
-    });
+    if (isObject(json.whisperOptions)) config.whisperOptions = json.whisperOptions;
+    if (isObject(json.shellOptions)) config.shellOptions = json.shellOptions;
+    return config;
+  } catch (error) {
+    logger.warn("Failed to parse config", { configPath, error: errorMessage(error) });
     return {};
   }
 }
-
-export default loadConfig;
-
-

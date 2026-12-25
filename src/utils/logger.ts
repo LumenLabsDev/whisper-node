@@ -9,14 +9,6 @@ export enum LogLevel {
   DEBUG = 3,
 }
 
-export interface LogEntry {
-  timestamp: string;
-  level: LogLevel;
-  module: string;
-  message: string;
-  data?: any;
-}
-
 /**
  * JSON-encode log data without throwing: errors keep their message and code,
  * circular references and BigInts are replaced, functions are named.
@@ -59,7 +51,7 @@ export class Logger {
     const timestamp = new Date().toISOString();
     const levelName = LogLevel[level];
     const prefix = `[${timestamp}] [${levelName}] [${this.module}]`;
-    
+
     if (data !== undefined) {
       return `${prefix} ${message} ${serialize(data)}`;
     }
@@ -125,8 +117,3 @@ function getLogLevelFromEnv(): LogLevel {
       return LogLevel.INFO;
   }
 }
-
-/**
- * Default logger instance for general use
- */
-export const defaultLogger = createLogger('whisper-node');

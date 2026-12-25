@@ -8,9 +8,11 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { readWavInfo, writeWavPCM16, decodeToPCM16, readPCM16 } = require('../packages/audio');
 const shellModule = require('../dist/infra/shell');
-const { transcribe, whisper, transcribeStream, parseLanguageInfo } = require('../dist/index');
-const { findSplitOffset } = require('../dist/core/stream');
-const { createTranscriptLineParser } = require('../dist/utils/transcription');
+const { transcribe, whisper, transcribeStream, parseLanguageInfo, configure, WhisperNodeError } = require('../dist/index');
+const { resetRuntimeConfig } = require('../dist/config/runtime');
+const { ChunkSplitter, findSplitOffset } = require('../dist/core/chunking');
+const { createTranscriptLineParser, msToTime } = require('../dist/utils/transcription');
+const { resolveOptions } = require('../dist/config/options');
 const { makeWav } = require('./support/wav');
 
 let temporary;
@@ -207,4 +209,73 @@ test('stream transcription validates options and stops when aborted', async () =
     }
   }, error => error.code === 'ABORTED');
   assert.equal(received.length, 2);
+});
+
+test('aborting ends the stream even while a live source is stalled', { timeout: 5000 }, async () => {
+  fakeShell();
+  const controller = new AbortController();
+  async function* stalled() {
+    yield tonePcm(0.5);
+    await new Promise(() => {}); // a muted microphone: no more data, no end
+  }
+  setTimeout(() => controller.abort(new Error('user stopped')), 20);
+  await assert.rejects(async () => {
+    for await (const _ of transcribeStream(stalled(), { modelPath: 'fixture.bin', inputFormat: 'pcm_s16le', signal: controller.signal })) { /* drain */ }
+  }, error => error.code === 'ABORTED' && error.cause.message === 'user stopped');
+});
+
+test('chunks do not depend on how the source slices its audio, nor alias its buffers', () => {
+  const pcm = tonePcm(7, [1.7, 1.8]);
+  const split = size => {
+    const splitter = new ChunkSplitter(2 * 32000);
+    const chunks = [];
+    for (let offset = 0; offset < pcm.length; offset += size) {
+      const piece = Buffer.from(pcm.subarray(offset, offset + size));
+      chunks.push(...splitter.push(piece));
+      piece.fill(0xff); // a source may reuse its buffer
+    }
+    return [...chunks, splitter.rest()];
+  };
+  const whole = split(pcm.length);
+  assert.ok(whole.length >= 4);
+  assert.deepEqual(Buffer.concat(whole), pcm);
+  for (const size of [333, 640, 65536]) assert.deepEqual(split(size), whole, `${size}-byte pieces`);
+});
+
+test('wrapped failures keep their documented code and original cause', async () => {
+  const input = path.join(temporary, 'codes.wav');
+  fs.writeFileSync(input, makeWav({ samples: Array(16000).fill(1000) }));
+  const mp3 = path.join(temporary, 'codes.mp3');
+  fs.writeFileSync(mp3, 'ID3 not really audio');
+  const isFfmpegMissing = error => error instanceof WhisperNodeError && error.code === 'ERR_FFMPEG_NOT_FOUND' && error.cause instanceof Error;
+  try {
+    configure({ ffmpegPath: path.join(temporary, 'missing-ffmpeg') });
+    await assert.rejects(transcribe(mp3, { modelPath: 'fixture.bin' }), isFfmpegMissing);
+    await assert.rejects(async () => { for await (const _ of transcribeStream(mp3, { modelPath: 'fixture.bin' })) { /* drain */ } }, isFfmpegMissing);
+    configure({ nativeRoot: path.join(temporary, 'missing-native') });
+    await assert.rejects(transcribe(input, { modelPath: 'fixture.bin' }), error => error.code === 'NATIVE_NOT_FOUND');
+  } finally {
+    resetRuntimeConfig();
+  }
+  // A native exit status is not an error code.
+  shellModule.default = async () => { throw Object.assign(new Error('native failure'), { code: 3 }); };
+  await assert.rejects(transcribe(input, { modelPath: 'fixture.bin' }), error => error.code === undefined && error.cause.code === 3);
+});
+
+test('a model passed by the caller replaces the configured one', t => {
+  const config = path.join(temporary, 'model.config.json');
+  fs.writeFileSync(config, JSON.stringify({ modelName: 'base', whisperOptions: { language: 'pt', threads: 2 } }));
+  process.env.WHISPER_NODE_CONFIG = config;
+  t.after(() => { delete process.env.WHISPER_NODE_CONFIG; });
+  const pick = ({ modelName, modelPath }) => [modelName, modelPath];
+  assert.deepEqual(pick(resolveOptions()), ['base', undefined]);
+  assert.deepEqual(pick(resolveOptions({ modelPath: 'custom.bin' })), [undefined, 'custom.bin']);
+  assert.deepEqual(pick(resolveOptions({ modelName: 'small' })), ['small', undefined]);
+  assert.deepEqual(resolveOptions({ whisperOptions: { language: 'en' } }).whisperOptions, { language: 'en', threads: 2 });
+});
+
+test('timestamps round to whole milliseconds', () => {
+  assert.equal(msToTime(999.6), '00:00:01.000');
+  assert.equal(msToTime(3723004.2), '01:02:03.004');
+  assert.equal(msToTime(-5), '00:00:00.000');
 });

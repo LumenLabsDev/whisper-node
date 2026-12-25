@@ -20,20 +20,16 @@ export interface IShellRunOptions {
   signal?: AbortSignal;
 }
 
+/** Run whisper-cli, building it first where that is supported. */
 export default async function whisperShell(
   command: CppInvocation,
   options: IShellOptions = {},
   run: IShellRunOptions = {},
 ): Promise<IShellOutput> {
-  const { binary, cwd } = await findNativeProgram("cli", options);
+  const silent = options.silent ?? true;
+  const { binary, cwd } = await findNativeProgram("cli", { silent });
   try {
-    return await runProcess(binary, command.args, {
-      cwd,
-      silent: options.silent ?? true,
-      onStdout: run.onStdout,
-      onStderr: run.onStderr,
-      signal: run.signal,
-    });
+    return await runProcess(binary, command.args, { ...run, cwd, silent });
   } catch (error) {
     if (isMissingDllExit((error as { code?: number }).code)) throw missingRuntimeError(cwd);
     throw error;
