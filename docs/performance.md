@@ -27,6 +27,26 @@ Validation includes 36 automated tests and a comparison against the baseline for
 
 To compare another checkout with the same harness, compile that checkout and run `node --expose-gc scripts/benchmark.js --root /path/to/checkout --output baseline.json`. Use the same Node.js version, machine and FFmpeg binary for both runs. Raw measurements are recorded in [performance-results.json](performance-results.json).
 
+## Streaming and server overhead (after 1.1.0)
+
+Compared with commit `afd3c8c`. These costs are the wrapper's own; whisper.cpp inference is unchanged, and transcripts of a real recording were identical in file, word-level, diarized, CLI-stream and server modes.
+
+| Operation | Before | After | Ratio |
+| --- | ---: | ---: | ---: |
+| Split 5 min of PCM received in 20 ms pieces into 30 s chunks | 1265.1 ms | 17.0 ms | 74x |
+| MFCCs for 5 min of audio (spectral diarization) | 195.5 ms | 128.6 ms | 1.5x |
+| `createWhisperServer()`, `base-q5_1` | 187 ms | 135 ms | 1.4x |
+| `createWhisperServer()`, `small-q5_1` | 387 ms | 224 ms | 1.7x |
+| Host process kept alive after `server.close()` | 4987 ms | 0 ms | |
+
+Measured on 2026-12-25 on the machine described above. The first two rows are medians of 7 and 15 samples, alternating both versions in one process because the machine was running other work, so compare the ratios rather than the absolute times. The server rows are medians of 7 starts with the model in the OS cache.
+
+- The splitter used to join the whole pending buffer with every piece it received, so the cost grew with the square of the chunk length. It now writes each piece once into a fixed-size buffer. Chunk boundaries are the same.
+- Readiness checks used to back off up to 250 ms, so a loaded server could wait for the next check. They now run every 20 ms.
+- A 5-second shutdown limit left its timer running after the server had already exited.
+
+The "Server start" column below was measured with the earlier readiness checks.
+
 ## Inference: CLI mode vs server mode (1.1.0)
 
 Latency to transcribe one 5-second chunk of Portuguese speech with `language: 'pt'` and 4 threads. The CLI mode starts `whisper-cli.exe` for each chunk, so it loads the model every time. The server mode sends the chunk from memory to a `whisper-server.exe` that is already running. Each figure is the median of 7 requests after one warmup; the five 5-second chunks were used in turn. The ranges are the minimum and maximum of those 7.

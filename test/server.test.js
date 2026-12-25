@@ -7,8 +7,9 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { createWhisperServer, configure } = require('../dist/index');
-const { toPCM16Bytes, parseVtt } = require('../dist/core/server');
+const { toPCM16Bytes, parseVtt } = require('../dist/core/server-protocol');
 const { resetRuntimeConfig } = require('../dist/config/runtime');
+const { runProcess } = require('../packages/process');
 
 const FAKE = path.join(__dirname, 'support', 'fake-whisper-server.js');
 const launcher = { file: process.execPath, args: [FAKE] };
@@ -185,6 +186,11 @@ test('server options are validated before any process starts', async () => {
   await assert.rejects(server.transcribePCM(tone(1), { language: 'xx-yy' }), /ISO 639/);
   assert.deepEqual(await server.transcribePCM(tone(0.05)), { transcript: [] });
   assert.equal(entries().filter(entry => entry.event === 'request').length, 0);
+});
+
+test('nothing keeps the host process alive after close', async () => {
+  const { stdout } = await runProcess(process.execPath, [path.join(__dirname, 'support', 'close-server.js'), model]);
+  assert.ok(Number(stdout) < 1500, `process stayed alive for ${stdout.trim()} ms`);
 });
 
 test('beam size is passed to the server as beam and best-of', async () => {

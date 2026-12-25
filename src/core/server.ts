@@ -1,21 +1,38 @@
 import { ChildProcess, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { encodeWavPCM16 } from "../../packages/audio";
+import { loadConfig } from "../config/config";
+import { resolveModelSelection } from "../config/options";
 import { findNativeProgram, isMissingDllExit, missingRuntimeError } from "../infra/native";
-import { IFlagTypes, getFlags, modelPathOrName, validatePrompt, validateThreads } from "./whisper";
-import { IChunkingOptions, IStreamSegment, MIN_CHUNK_BYTES, StreamSource, runChunkedStream, validateChunking } from "./stream";
-import { ITranscriptLine, msToTime } from "../utils/transcription";
-import { ILanguageInfo } from "../utils/language";
-import { ModelNotFoundError, ValidationError, WhisperNodeError } from "../utils/errors";
+import { ModelNotFoundError, ValidationError, WhisperNodeError, errorMessage } from "../utils/errors";
+import type { ILanguageInfo } from "../utils/language";
 import { createLogger } from "../utils/logger";
 import { cleanupTempFilesOnce } from "../utils/tempfiles";
-import { loadConfig } from "../config/config";
+import type { ITranscriptLine } from "../utils/transcription";
+import { validateInteger, validateLanguage, validatePrompt, validateSegmentLength, validateThreads } from "../utils/validation";
+import type { IChunkBackend } from "./backend";
+import { IChunkingOptions, MIN_CHUNK_BYTES, StreamSource, resolveChunkBytes } from "./chunking";
+import { getFlags } from "./flags";
+import { resolveModelPath } from "./models";
+import { InferenceResult, ServerAddress, getHealth, isConnectionError, postInference, toLanguageInfo, toPCM16Bytes, toTranscript } from "./server-protocol";
+import { IStreamSegment, runChunkedStream } from "./stream";
 
 const logger = createLogger("server");
+
+const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_RESTARTS = 5;
+/** Interval between readiness checks. A check costs about a millisecond on the loopback interface. */
+const HEALTH_POLL_MS = 20;
+/** Consecutive 404 answers after which the port is considered taken by another program. */
+const FOREIGN_ANSWERS = 5;
+/** Characters of native output kept for error messages. */
+const OUTPUT_TAIL_LENGTH = 8192;
 
 /** Options for `createWhisperServer`. */
 export interface IWhisperServerOptions {
@@ -101,88 +118,45 @@ export interface IWhisperServer {
   close(): Promise<void>;
 }
 
-interface Instance {
+/** A running process. `intentional` marks an exit that we caused. */
+interface Instance extends ServerAddress {
   child: ChildProcess;
-  port: number;
-  token: string;
   exited: Promise<void>;
   intentional: boolean;
 }
 
 /** Children still running, killed if the host process exits without calling close(). */
 const live = new Set<ChildProcess>();
-let exitHook = false;
 function track(child: ChildProcess): void {
+  if (!live.size) process.once("exit", killLive);
   live.add(child);
-  child.once("exit", () => live.delete(child));
-  if (exitHook) return;
-  exitHook = true;
-  process.once("exit", () => { for (const item of live) item.kill(); });
+  child.once("exit", () => {
+    live.delete(child);
+    if (!live.size) process.removeListener("exit", killLive);
+  });
+}
+function killLive(): void {
+  for (const child of live) child.kill();
 }
 
-const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.unref();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const { port } = probe.address() as net.AddressInfo;
-      probe.close(() => resolve(port));
-    });
+/** Wait until `promise` settles, at most `ms`. Leaves no timer behind to keep the host process alive. */
+function waitAtMost(promise: Promise<unknown>, ms: number): Promise<void> {
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    void promise.finally(() => { clearTimeout(timer); resolve(); });
   });
 }
 
-function validateLanguage(language: unknown): void {
-  if (language != null && (typeof language !== "string" || !/^(auto|[a-z]{2,3})$/i.test(language))) {
-    throw new ValidationError("language must be 'auto' or an ISO 639 code such as 'pt'");
-  }
+async function freePort(): Promise<number> {
+  const probe = net.createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address() as net.AddressInfo;
+  probe.close();
+  await once(probe, "close");
+  return port;
 }
 
-function positiveInteger(name: string, value: unknown, allowZero = false): void {
-  if (value == null) return;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < (allowZero ? 0 : 1)) {
-    throw new ValidationError(`${name} must be ${allowZero ? "a non-negative" : "a positive"} integer`);
-  }
-}
-
-/** Convert supported sample containers to little-endian PCM16 bytes. */
-export function toPCM16Bytes(pcm: Uint8Array | Int16Array | Float32Array): Buffer {
-  if (pcm instanceof Float32Array) {
-    const out = Buffer.allocUnsafe(pcm.length * 2);
-    for (let i = 0; i < pcm.length; i++) {
-      const value = Math.max(-1, Math.min(1, pcm[i] || 0));
-      out.writeInt16LE(value < 0 ? Math.round(value * 32768) : Math.round(value * 32767), i * 2);
-    }
-    return out;
-  }
-  if (pcm instanceof Int16Array) {
-    const out = Buffer.allocUnsafe(pcm.length * 2);
-    for (let i = 0; i < pcm.length; i++) out.writeInt16LE(pcm[i], i * 2);
-    return out;
-  }
-  if (pcm instanceof Uint8Array) {
-    if (pcm.byteLength % 2) throw new ValidationError("PCM16 data must contain whole 16-bit samples");
-    return Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-  }
-  throw new ValidationError("pcm must be a Buffer, Uint8Array, Int16Array or Float32Array");
-}
-
-function multipart(fields: Record<string, string>, wav: Buffer): { body: Buffer; boundary: string } {
-  let boundary: string;
-  do boundary = `----whisper-node-${randomBytes(16).toString("hex")}`;
-  while (Object.values(fields).some(value => value.includes(boundary)));
-  const parts: Buffer[] = [];
-  for (const [name, value] of Object.entries(fields)) {
-    parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`, "utf8"));
-  }
-  parts.push(Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="audio.wav"\r\nContent-Type: audio/wav\r\n\r\n`));
-  parts.push(wav, Buffer.from(`\r\n--${boundary}--\r\n`));
-  return { body: Buffer.concat(parts), boundary };
-}
-
-const CONNECTION_ERRORS = new Set(["ECONNRESET", "ECONNREFUSED", "EPIPE", "ECONNABORTED", "ERR_STREAM_PREMATURE_CLOSE"]);
+const closedError = () => new WhisperNodeError("Whisper server is closed", "SERVER_CLOSED");
 
 class WhisperServer implements IWhisperServer {
   private instance?: Instance;
@@ -194,7 +168,7 @@ class WhisperServer implements IWhisperServer {
   private restartTimer?: NodeJS.Timeout;
   private failures = 0;
   private starts = 0;
-  private stderrTail = "";
+  private outputTail = "";
   private readonly agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
 
   constructor(private readonly options: IWhisperServerOptions) {}
@@ -208,113 +182,106 @@ class WhisperServer implements IWhisperServer {
     await this.ensure();
   }
 
-  private ensure(): Promise<Instance> {
-    if (this.closed) return Promise.reject(new WhisperNodeError("Whisper server is closed", "SERVER_CLOSED"));
-    if (this.instance) return Promise.resolve(this.instance);
+  /** The running process, starting one if needed. Concurrent callers share the same start. */
+  private async ensure(): Promise<Instance> {
+    if (this.closed) throw closedError();
+    if (this.instance) return this.instance;
     this.starting ??= this.launch().finally(() => { this.starting = undefined; });
     return this.starting;
   }
 
   private async launch(): Promise<Instance> {
     clearTimeout(this.restartTimer);
-    const options = this.options;
-    const model = modelPathOrName(options.modelName, options.modelPath);
+    const { launcher, executable, modelName, modelPath, port } = this.options;
+    const model = resolveModelPath(modelName, modelPath);
     if (!existsSync(model)) throw new ModelNotFoundError(model);
-    const native = options.launcher
-      ? { binary: options.launcher.file, cwd: undefined }
-      : options.executable
-        ? { binary: options.executable, cwd: path.dirname(options.executable) }
+    const native = launcher ? { binary: launcher.file, cwd: undefined }
+      : executable ? { binary: executable, cwd: path.dirname(executable) }
         : await findNativeProgram("server");
-    const attempts = options.port ? 1 : 3;
-    let lastError: unknown;
-    for (let attempt = 0; attempt < attempts; attempt++) {
-      if (this.closed) break;
-      const port = options.port ?? await freePort();
-      // A random request path makes every route unguessable to other local programs and web pages,
-      // and proves that the process answering on the port is ours.
-      const token = randomBytes(16).toString("hex");
-      const args = [
-        ...(options.launcher?.args ?? []),
-        "-m", model,
-        "--host", "127.0.0.1",
-        "--port", String(port),
-        "--request-path", `/${token}`,
-        "-l", options.language ?? "en",
-        ...getFlags({ threads: options.threads }),
-        ...(options.prompt ? ["--prompt", options.prompt] : []),
-        ...(options.beamSize ? ["-bs", String(options.beamSize), "-bo", String(options.beamSize)] : []),
-      ];
-      this.stderrTail = "";
-      const child = spawn(native.binary, args, {
-        cwd: native.cwd, windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"],
-      });
-      const keepTail = (chunk: Buffer) => { this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-8192); };
-      child.stdout?.on("data", keepTail);
-      child.stderr?.on("data", keepTail);
-      let exitCode: number | null | undefined;
-      let spawnError: Error | undefined;
-      const exited = new Promise<void>(resolve => {
-        child.once("error", error => { spawnError = error; exitCode ??= -1; resolve(); });
-        child.once("exit", code => { exitCode = code; resolve(); });
-      });
-      if (child.pid) track(child);
-      const instance: Instance = { child, port, token, exited, intentional: false };
+    // Another program can take a free port before the server binds it; a fixed port is tried once.
+    for (let attempts = port ? 1 : 3; ; attempts--) {
+      if (this.closed) throw closedError();
       try {
-        await this.waitReady(instance, () => exitCode);
+        const instance = await this.spawnInstance(native, model, port ?? await freePort());
+        this.instance = instance;
+        this.starts++;
+        void instance.exited.then(() => this.onExit(instance));
+        logger.info("Whisper server ready", { port: instance.port, pid: instance.child.pid, model });
+        this.scheduleIdle();
+        return instance;
       } catch (error) {
-        instance.intentional = true;
-        child.kill();
-        await exited;
-        if (spawnError) throw new WhisperNodeError(`Failed to start whisper-server (${native.binary}): ${spawnError.message}`, "SERVER_START_FAILED");
-        if (isMissingDllExit(exitCode)) throw missingRuntimeError(native.cwd ?? path.dirname(native.binary));
-        lastError = error;
-        if ((error as WhisperNodeError).code === "SERVER_PORT_CONFLICT") continue;
-        throw error;
+        if (attempts <= 1 || (error as WhisperNodeError).code !== "SERVER_PORT_CONFLICT") throw error;
       }
-      exited.then(() => this.onExit(instance));
-      this.instance = instance;
-      this.starts++;
-      logger.info("Whisper server ready", { port, pid: child.pid, model });
-      this.scheduleIdle();
-      return instance;
     }
-    throw lastError ?? new WhisperNodeError("Whisper server is closed", "SERVER_CLOSED");
   }
 
-  private async waitReady(instance: Instance, exitCode: () => number | null | undefined): Promise<void> {
-    const deadline = Date.now() + (this.options.startupTimeoutMs ?? 60_000);
-    let wait = 25;
-    let foreign = 0;
-    while (Date.now() < deadline) {
-      if (this.closed) throw new WhisperNodeError("Whisper server is closed", "SERVER_CLOSED");
-      if (exitCode() !== undefined) {
-        throw new WhisperNodeError(`whisper-server exited during startup (${exitCode()}): ${this.stderrTail.trim().split("\n").slice(-3).join(" ")}`, "SERVER_START_FAILED");
+  /** Start one process and wait until its model is loaded. The process is gone if this rejects. */
+  private async spawnInstance(native: { binary: string; cwd?: string }, model: string, port: number): Promise<Instance> {
+    const { launcher, language = "en", threads, prompt, beamSize } = this.options;
+    // A random request path makes every route unguessable to other local programs and web pages,
+    // and proves that the process answering on the port is ours.
+    const token = randomBytes(16).toString("hex");
+    const args = [
+      ...(launcher?.args ?? []),
+      "-m", model,
+      "--host", "127.0.0.1",
+      "--port", String(port),
+      "--request-path", `/${token}`,
+      ...getFlags({ language, threads, prompt }),
+      ...(beamSize ? ["-bs", String(beamSize), "-bo", String(beamSize)] : []),
+    ];
+    this.outputTail = "";
+    const child = spawn(native.binary, args, {
+      cwd: native.cwd, windowsHide: true, shell: false, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const keepTail = (data: Buffer) => { this.outputTail = (this.outputTail + data.toString("utf8")).slice(-OUTPUT_TAIL_LENGTH); };
+    child.stdout?.on("data", keepTail);
+    child.stderr?.on("data", keepTail);
+    let spawnError: Error | undefined;
+    let running = true;
+    const exited = new Promise<void>(resolve => {
+      const settle = () => { running = false; resolve(); };
+      child.once("error", error => { spawnError = error; settle(); });
+      child.once("exit", settle);
+    });
+    if (child.pid) track(child);
+    const instance: Instance = { child, port, token, exited, intentional: false };
+    try {
+      await this.waitReady(instance, () => running);
+      return instance;
+    } catch (error) {
+      child.kill();
+      await exited;
+      if (spawnError) throw new WhisperNodeError(`Failed to start whisper-server (${native.binary}): ${spawnError.message}`, "SERVER_START_FAILED", { cause: spawnError });
+      if (isMissingDllExit(child.exitCode)) throw missingRuntimeError(native.cwd ?? path.dirname(native.binary));
+      throw error;
+    }
+  }
+
+  private async waitReady(instance: Instance, isRunning: () => boolean): Promise<void> {
+    const timeoutMs = this.options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
+    for (let foreign = 0; Date.now() < deadline;) {
+      if (this.closed) throw closedError();
+      if (!isRunning()) {
+        const output = this.outputTail.trim().split("\n").slice(-3).join(" ");
+        throw new WhisperNodeError(`whisper-server exited during startup (${instance.child.exitCode}): ${output}`, "SERVER_START_FAILED");
       }
-      const status = await this.get(instance, "/health").catch(() => 0);
+      const status = await getHealth(instance);
       if (status === 200) return;
       // Something else answers on this port: the request path is unknown to it.
-      if (status === 404 && ++foreign >= 3) throw new WhisperNodeError("Another program is using the server port", "SERVER_PORT_CONFLICT");
-      await Promise.race([delay(wait), instance.exited]);
-      wait = Math.min(250, wait * 2);
+      if (status === 404 && ++foreign >= FOREIGN_ANSWERS) {
+        throw new WhisperNodeError("Another program is using the server port", "SERVER_PORT_CONFLICT");
+      }
+      await waitAtMost(instance.exited, HEALTH_POLL_MS);
     }
-    throw new WhisperNodeError(`whisper-server did not become ready within ${this.options.startupTimeoutMs ?? 60_000} ms`, "SERVER_START_TIMEOUT");
-  }
-
-  private get(instance: Instance, route: string): Promise<number> {
-    return new Promise((resolve, reject) => {
-      const request = http.get({ host: "127.0.0.1", port: instance.port, path: `/${instance.token}${route}`, agent: false, timeout: 2000 }, response => {
-        response.resume();
-        resolve(response.statusCode ?? 0);
-      });
-      request.once("timeout", () => request.destroy(new Error("timeout")));
-      request.once("error", reject);
-    });
+    throw new WhisperNodeError(`whisper-server did not become ready within ${timeoutMs} ms`, "SERVER_START_TIMEOUT");
   }
 
   private onExit(instance: Instance): void {
     if (this.instance === instance) this.instance = undefined;
     if (instance.intentional || this.closed) return;
-    logger.warn("whisper-server exited unexpectedly", { pid: instance.child.pid, output: this.stderrTail.slice(-500) });
+    logger.warn("whisper-server exited unexpectedly", { pid: instance.child.pid, output: this.outputTail.slice(-500) });
     this.scheduleRestart();
   }
 
@@ -324,7 +291,7 @@ class WhisperServer implements IWhisperServer {
    */
   private scheduleRestart(): void {
     if (this.closed || this.options.autoRestart === false) return;
-    if (this.failures >= (this.options.maxRestarts ?? 5)) {
+    if (this.failures >= (this.options.maxRestarts ?? DEFAULT_MAX_RESTARTS)) {
       logger.error("whisper-server keeps failing; automatic restarts stopped until the next request", { failures: this.failures });
       return;
     }
@@ -334,7 +301,7 @@ class WhisperServer implements IWhisperServer {
     this.restartTimer = setTimeout(() => {
       if (this.closed || this.instance || this.starting) return;
       this.ensure().catch(error => {
-        logger.error("Failed to restart whisper-server", { error: error instanceof Error ? error.message : error, failures: this.failures });
+        logger.error("Failed to restart whisper-server", { error: errorMessage(error), failures: this.failures });
         this.scheduleRestart();
       });
     }, backoff);
@@ -343,164 +310,109 @@ class WhisperServer implements IWhisperServer {
 
   private scheduleIdle(): void {
     clearTimeout(this.idleTimer);
-    const ms = this.options.idleTimeoutMs ?? 0;
-    if (!ms || this.active || !this.instance) return;
-    this.idleTimer = setTimeout(() => {
-      if (!this.active) this.stop("idle").catch(() => {});
-    }, ms);
+    const { idleTimeoutMs } = this.options;
+    if (!idleTimeoutMs || this.active || !this.instance) return;
+    this.idleTimer = setTimeout(() => { if (!this.active) void this.stop("idle"); }, idleTimeoutMs);
     this.idleTimer.unref();
   }
 
   private async stop(reason: string): Promise<void> {
-    const instance = this.instance;
+    const { instance } = this;
     if (!instance) return;
     instance.intentional = true;
     this.instance = undefined;
     logger.info("Stopping whisper-server", { reason, pid: instance.child.pid });
     instance.child.kill();
-    await Promise.race([instance.exited, delay(5000)]);
-  }
-
-  private post(instance: Instance, body: Buffer, boundary: string, signal: AbortSignal, json: boolean): Promise<unknown> {
-    return new Promise((resolve, reject) => {
-      const request = http.request({
-        host: "127.0.0.1",
-        port: instance.port,
-        path: `/${instance.token}/inference`,
-        method: "POST",
-        agent: this.agent,
-        signal,
-        headers: { "content-type": `multipart/form-data; boundary=${boundary}`, "content-length": body.length },
-      }, response => {
-        const chunks: Buffer[] = [];
-        response.on("data", chunk => chunks.push(chunk));
-        response.once("error", reject);
-        response.once("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          if (response.statusCode !== 200) {
-            return reject(new WhisperNodeError(`whisper-server returned ${response.statusCode}: ${text.slice(0, 300)}`, "SERVER_REQUEST_FAILED"));
-          }
-          // Errors are JSON even when a text format was requested.
-          if (!json && !text.trimStart().startsWith("{")) return resolve(text);
-          try {
-            const json = JSON.parse(text);
-            if (json && typeof json === "object" && "error" in json) {
-              return reject(new WhisperNodeError(`whisper-server error: ${String(json.error)}`, "SERVER_REQUEST_FAILED"));
-            }
-            resolve(json);
-          } catch {
-            reject(new WhisperNodeError(`whisper-server returned invalid JSON: ${text.slice(0, 300)}`, "SERVER_REQUEST_FAILED"));
-          }
-        });
-      });
-      request.once("error", reject);
-      request.end(body);
-    });
+    await waitAtMost(instance.exited, 5000);
   }
 
   /** Serialize requests: whisper-server decodes one at a time, and timeouts should not count queue time. */
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(task, task);
+    const run = this.queue.then(task);
     this.queue = run.catch(() => {});
     return run;
+  }
+
+  /** Send one request, retrying once on a fresh process if the current one dies under it. */
+  private async infer(fields: Record<string, string>, wav: Buffer, callerSignal?: AbortSignal): Promise<InferenceResult> {
+    callerSignal?.throwIfAborted();
+    clearTimeout(this.idleTimer);
+    this.active++;
+    try {
+      for (let retried = false; ; retried = true) {
+        const instance = await this.ensure();
+        const timeout = AbortSignal.timeout(this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+        const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+        try {
+          const result = await postInference(instance, fields, wav, { agent: this.agent, signal });
+          this.failures = 0;
+          return result;
+        } catch (error) {
+          if (retried || !isConnectionError(error) || signal.aborted || this.closed) throw error;
+          await waitAtMost(instance.exited, 2000);
+          const { exitCode, signalCode } = instance.child;
+          if (exitCode === null && signalCode === null) throw error;
+          if (this.instance === instance) this.instance = undefined;
+          logger.warn("Retrying request after whisper-server exit", { error: errorMessage(error) });
+        }
+      }
+    } finally {
+      this.active--;
+      this.scheduleIdle();
+    }
   }
 
   async transcribePCM(pcm: Uint8Array | Int16Array | Float32Array, options: ITranscribePCMOptions = {}): Promise<IServerTranscription> {
     validateLanguage(options.language);
     validatePrompt(options.prompt);
-    positiveInteger("timestamp_size", options.timestamp_size, true);
+    validateSegmentLength(options);
     if (options.offsetMs != null && (!Number.isFinite(options.offsetMs) || options.offsetMs < 0)) {
       throw new ValidationError("offsetMs must be a non-negative number");
     }
-    if (options.word_timestamps && options.timestamp_size != null) throw new ValidationError("Use timestamp_size OR word_timestamps, not both");
     const bytes = toPCM16Bytes(pcm);
-    const language = (options.language ?? this.options.language ?? "en").toLowerCase();
-    if (this.closed) throw new WhisperNodeError("Whisper server is closed", "SERVER_CLOSED");
+    if (this.closed) throw closedError();
     if (bytes.length < MIN_CHUNK_BYTES) return { transcript: [] };
 
-    // verbose_json adds per-word timing work (about +90 % per request in our measurements), but it is
-    // the only format that reports the detected language. VTT keeps segment timestamps at plain-JSON cost.
-    const format = language === "auto" ? "verbose_json" : "vtt";
-    const fields: Record<string, string> = { response_format: format, language };
+    const language = (options.language ?? this.options.language ?? "en").toLowerCase();
     const prompt = options.prompt ?? this.options.prompt;
-    if (prompt) fields.prompt = prompt;
-    if (options.word_timestamps) fields.max_len = "1";
-    else if (options.timestamp_size != null) fields.max_len = String(options.timestamp_size);
-    const { body, boundary } = multipart(fields, encodeWavPCM16(bytes));
+    const maxLength = options.word_timestamps ? 1 : options.timestamp_size;
+    const result = await this.enqueue(() => this.infer({
+      // verbose_json adds per-word timing work (about +90 % per request in our measurements), but it is
+      // the only format that reports the detected language. VTT keeps segment timestamps at plain-JSON cost.
+      response_format: language === "auto" ? "verbose_json" : "vtt",
+      language,
+      ...(prompt ? { prompt } : {}),
+      ...(maxLength != null ? { max_len: String(maxLength) } : {}),
+    }, encodeWavPCM16(bytes), options.signal));
 
-    const response = await this.enqueue(async () => {
-      options.signal?.throwIfAborted();
-      clearTimeout(this.idleTimer);
-      this.active++;
-      try {
-        for (let attempt = 0; ; attempt++) {
-          const instance = await this.ensure();
-          const timeout = AbortSignal.timeout(this.options.requestTimeoutMs ?? 120_000);
-          const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-          try {
-            const result = await this.post(instance, body, boundary, signal, format === "verbose_json");
-            this.failures = 0;
-            return result;
-          } catch (error) {
-            const code = (error as NodeJS.ErrnoException).code ?? "";
-            if (attempt > 0 || !CONNECTION_ERRORS.has(code) || signal.aborted || this.closed) throw error;
-            // The process died under the request: wait for its exit, then retry once on a fresh process.
-            await Promise.race([instance.exited, delay(2000)]);
-            if (this.instance === instance && instance.child.exitCode === null) throw error;
-            if (this.instance === instance) this.instance = undefined;
-            logger.warn("Retrying request after whisper-server exit", { code });
-          }
-        }
-      } finally {
-        this.active--;
-        this.scheduleIdle();
-      }
-    });
-    const json: VerboseJson = typeof response === "string" ? { segments: parseVtt(response) } : response as VerboseJson;
-
-    const offset = options.offsetMs ?? 0;
-    // whisper.cpp pads input to 30 s, so the last segment can end after the audio does.
-    const durationMs = (bytes.length / 2 / 16000) * 1000;
-    const clamp = (seconds: unknown) => Math.min(Math.max(Number(seconds) * 1000 || 0, 0), durationMs);
-    const transcript: ITranscriptLine[] = (json.segments ?? []).map(segment => {
-      const start = clamp(segment.start);
-      return {
-        start: msToTime(Math.round(offset + start)),
-        end: msToTime(Math.round(offset + Math.max(start, clamp(segment.end)))),
-        speech: String(segment.text ?? "").trim(),
-      };
-    }).filter(line => line.speech);
-    const info = languageInfo(json, language);
-    return { transcript, ...(info ? { language: info } : {}) };
+    const detected = toLanguageInfo(result, language);
+    return {
+      transcript: toTranscript(result.segments, bytes.length, options.offsetMs),
+      ...(detected ? { language: detected } : {}),
+    };
   }
 
+  /** Chunk backend that sends each chunk to this server. */
+  private readonly chunkBackend: IChunkBackend = {
+    transcribe: (pcm, _index, { language, prompt, word_timestamps }, signal) => {
+      let detected: ILanguageInfo | undefined;
+      const request = async () => {
+        const result = await this.transcribePCM(pcm, { language, prompt, word_timestamps, signal });
+        detected = result.language;
+        return result.transcript;
+      };
+      async function* lines() { yield* await request(); }
+      return { lines: lines(), language: () => detected };
+    },
+  };
+
   transcribeStream(source: StreamSource, options: IServerStreamOptions = {}): AsyncGenerator<IStreamSegment, void, undefined> {
-    validateChunking(options);
+    resolveChunkBytes(options);
     validateLanguage(options.language);
     validatePrompt(options.prompt);
-    const server = this;
-    const whisperOptions: IFlagTypes = {
-      language: options.language ?? this.options.language ?? "en",
-      ...(options.prompt != null ? { prompt: options.prompt } : {}),
-      ...(options.word_timestamps ? { word_timestamps: true } : {}),
-    };
-    return runChunkedStream(source, {
-      ...options,
-      whisperOptions,
-      backend: {
-        transcribe(pcm, _index, flags, signal) {
-          let language: ILanguageInfo | undefined;
-          async function* lines() {
-            const result = await server.transcribePCM(pcm, {
-              language: flags.language, prompt: flags.prompt, word_timestamps: flags.word_timestamps, signal,
-            });
-            language = result.language;
-            yield* result.transcript;
-          }
-          return { lines: lines(), language: () => language };
-        },
-      },
-    });
+    const { prompt, word_timestamps } = options;
+    const language = options.language ?? this.options.language ?? "en";
+    return runChunkedStream(source, { ...options, whisperOptions: { language, prompt, word_timestamps }, backend: this.chunkBackend });
   }
 
   async close(): Promise<void> {
@@ -514,36 +426,19 @@ class WhisperServer implements IWhisperServer {
   }
 }
 
-interface VerboseJson {
-  language?: string;
-  detected_language_probability?: number;
-  language_probabilities?: Record<string, number>;
-  segments?: { start: number; end: number; text: string }[];
-}
-
-const VTT_CUE = /(\d+):(\d{2}):(\d{2})\.(\d{3}) --> (\d+):(\d{2}):(\d{2})\.(\d{3})[^\n]*\n([\s\S]*?)(?=\n\s*\n|\s*$)/g;
-
-/** Parse whisper-server WebVTT output into segments in seconds. */
-export function parseVtt(vtt: string): { start: number; end: number; text: string }[] {
-  const seconds = (h: string, m: string, s: string, ms: string) => Number(h) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
-  const segments: { start: number; end: number; text: string }[] = [];
-  for (const match of vtt.replace(/\r\n/g, "\n").matchAll(VTT_CUE)) {
-    segments.push({
-      start: seconds(match[1], match[2], match[3], match[4]),
-      end: seconds(match[5], match[6], match[7], match[8]),
-      text: match[9].replace(/\n/g, " "),
-    });
+function validateServerOptions(options: IWhisperServerOptions): void {
+  validateLanguage(options.language);
+  validateThreads(options.threads);
+  validatePrompt(options.prompt);
+  validateInteger("beamSize", options.beamSize, 1, 16);
+  validateInteger("port", options.port, 1, 65535);
+  validateInteger("idleTimeoutMs", options.idleTimeoutMs, 0);
+  validateInteger("startupTimeoutMs", options.startupTimeoutMs, 1);
+  validateInteger("requestTimeoutMs", options.requestTimeoutMs, 1);
+  validateInteger("maxRestarts", options.maxRestarts, 0);
+  if (options.executable != null && (typeof options.executable !== "string" || !path.isAbsolute(options.executable))) {
+    throw new ValidationError("executable must be an absolute path");
   }
-  return segments;
-}
-
-/** whisper-server reports language names; detection also reports probabilities keyed by ISO code. */
-function languageInfo(json: VerboseJson, requested: string): ILanguageInfo | undefined {
-  if (requested !== "auto") return { code: requested, detected: false };
-  const ranked = Object.entries(json.language_probabilities ?? {}).sort((a, b) => b[1] - a[1]);
-  if (!ranked.length) return undefined;
-  const probability = json.detected_language_probability ?? ranked[0][1];
-  return { code: ranked[0][0].toLowerCase(), detected: true, ...(Number.isFinite(probability) ? { probability } : {}) };
 }
 
 /**
@@ -553,30 +448,10 @@ function languageInfo(json: VerboseJson, requested: string): ILanguageInfo | und
  */
 export async function createWhisperServer(options: IWhisperServerOptions = {}): Promise<IWhisperServer> {
   if (!options || typeof options !== "object") throw new ValidationError("createWhisperServer expects an options object");
-  const config = loadConfig();
-  const resolved: IWhisperServerOptions = {
-    ...options,
-    modelName: options.modelName ?? (options.modelPath ? undefined : config.modelName),
-    modelPath: options.modelPath ?? (options.modelName ? undefined : config.modelPath),
-  };
-  validateLanguage(resolved.language);
-  validateThreads(resolved.threads);
-  validatePrompt(resolved.prompt);
-  positiveInteger("beamSize", resolved.beamSize);
-  if (resolved.beamSize != null && resolved.beamSize > 16) throw new ValidationError("beamSize must be at most 16");
-  if (resolved.port != null && (!Number.isInteger(resolved.port) || resolved.port < 1 || resolved.port > 65535)) {
-    throw new ValidationError("port must be an integer between 1 and 65535");
-  }
-  positiveInteger("idleTimeoutMs", resolved.idleTimeoutMs, true);
-  positiveInteger("startupTimeoutMs", resolved.startupTimeoutMs);
-  positiveInteger("requestTimeoutMs", resolved.requestTimeoutMs);
-  positiveInteger("maxRestarts", resolved.maxRestarts, true);
-  if (resolved.executable != null && (typeof resolved.executable !== "string" || !path.isAbsolute(resolved.executable))) {
-    throw new ValidationError("executable must be an absolute path");
-  }
+  validateServerOptions(options);
   // Server mode writes no audio, but startup is where stale chunks from crashed CLI streams are purged.
   cleanupTempFilesOnce();
-  const server = new WhisperServer(resolved);
+  const server = new WhisperServer({ ...options, ...resolveModelSelection(options, loadConfig()) });
   await server.start();
   return server;
 }

@@ -1,70 +1,32 @@
 import path from "path";
 
-/**
- * Default Whisper model name used when no model is provided by the caller.
- * Matches a filename in `lib/whisper.cpp/models` via the model map.
- */
+/** Model used when neither the caller nor the configuration file selects one. */
 export const DEFAULT_MODEL = "base.en";
 
-/**
- * Absolute path to the bundled Whisper models directory inside this package.
- * Resolved relative to the compiled JS output directory to work from npm installs.
- */
-export const MODELS_PATH = path.join(
-  __dirname,
-  "..",
-  "..",
-  "lib",
-  "whisper.cpp",
-  "models",
-);
+/** Bundled whisper.cpp directory, resolved from the compiled output so it works from npm installs. */
+export const WHISPER_CPP_PATH = path.join(__dirname, "..", "..", "lib", "whisper.cpp");
 
-/**
- * Absolute path to the bundled Whisper scripts directory inside this package.
- * Resolved relative to the compiled JS output directory to work from npm installs.
- */
-export const SCRIPTS_PATH = path.join(
-  __dirname,
-  "..",
-  "..",
-  "lib",
-  "whisper.cpp",
-  "scripts",
-);
+/** Bundled models directory. */
+export const MODELS_PATH = path.join(WHISPER_CPP_PATH, "models");
 
-/**
- * Root path to bundled whisper.cpp directory.
- */
-export const WHISPER_CPP_PATH = path.join(
-  __dirname,
-  "..",
-  "..",
-  "lib",
-  "whisper.cpp",
-);
+const SAMPLE_RATE = 16000;
 
-/**
- * Model downloader script filenames used by whisper.cpp
- */
-export const MODEL_SCRIPT_FILENAMES = {
-  posix: "download-ggml-model.sh",
-  windowsCmd: "download-ggml-model.cmd",
+/** Whisper's input format: 16 kHz mono PCM16. */
+export const AUDIO_CONSTANTS = {
+  SAMPLE_RATE,
+  BYTES_PER_SECOND: SAMPLE_RATE * 2,
+  PCM_SCALE_FACTOR: 32768,
 } as const;
 
-/**
- * Configuration constants for diarization
- */
 export const DIARIZATION_CONSTANTS = {
   DEFAULT_FRAME_MS: 20,
   DEFAULT_VAD_MULTIPLIER: 1.5,
   MIN_ENERGY_OFFSET: 1e-9,
+  DEFAULT_SPEAKERS: 2,
   MAX_SPEAKERS: 6,
-  MIN_SPEAKERS: 1,
 } as const;
 
-/**
- * Spectral (MFCC) diarization backend constants
- */
+/** Spectral (MFCC) diarization backend. */
 export const SPECTRAL_CONSTANTS = {
   FFT_SIZE: 512,
   WINDOW_MS: 25,
@@ -74,32 +36,18 @@ export const SPECTRAL_CONSTANTS = {
   MIN_VOICED_FRAMES: 5,
 } as const;
 
-/**
- * Streaming transcription constants
- */
 export const STREAM_CONSTANTS = {
   DEFAULT_CHUNK_SECONDS: 30,
   MIN_CHUNK_SECONDS: 2,
   MAX_CHUNK_SECONDS: 600,
   /** Fraction at the end of each chunk searched for a quiet split point. */
   SPLIT_SEARCH_FRACTION: 0.2,
+  /** Decoded chunks held in memory while whisper.cpp is busy. */
+  MAX_PENDING_CHUNKS: 2,
 } as const;
 
-/**
- * Download and network constants
- */
 export const NETWORK_CONSTANTS = {
   MAX_REDIRECTS: 5,
-  DOWNLOAD_TIMEOUT_MS: 60000, // abort after 1 minute without received bytes
+  /** Abort a download after this long without received bytes. */
+  DOWNLOAD_TIMEOUT_MS: 60_000,
 } as const;
-
-/**
- * Audio processing constants
- */
-export const AUDIO_CONSTANTS = {
-  SAMPLE_RATE: 16000,
-  WAV_HEADER_SIZE: 44,
-  PCM_SCALE_FACTOR: 32768,
-} as const;
-
-

@@ -13,6 +13,9 @@ const { readPCM16 } = requireTarget('./packages/audio');
 const { extractPCM16, computeVadThreshold } = requireTarget('./dist/core/vad');
 const { assignSpeakersToTranscript } = requireTarget('./dist/core/diarization');
 const { mergeWordLevelTranscript } = requireTarget('./dist/utils/transcription');
+const { runChunkedStream } = requireTarget('./dist/core/stream');
+const { computeMfcc } = requireTarget('./dist/core/features');
+const { kmeans } = requireTarget('./packages/clustering');
 
 function timestamp(milliseconds) {
   const value = Math.round(milliseconds);
@@ -33,6 +36,22 @@ function writeFixture(filename, seconds) {
   bytes.write('data', 36); bytes.writeUInt32LE(length * 2, 40);
   for (let i = 0; i < length; i++) bytes.writeInt16LE(Math.round(Math.sin(i * 0.17) * 12000), 44 + i * 2);
   fs.writeFileSync(filename, bytes);
+}
+
+/** Chunk `pcm`, delivered in `pieceBytes` pieces, without transcribing it. Returns the bytes received. */
+async function chunkAudio(pcm, pieceBytes, chunkSeconds) {
+  let received = 0;
+  const backend = {
+    transcribe(chunk) {
+      received += chunk.length;
+      return { lines: (async function* () {})(), language: () => undefined };
+    },
+  };
+  const pieces = (function* () {
+    for (let offset = 0; offset < pcm.length; offset += pieceBytes) yield pcm.subarray(offset, offset + pieceBytes);
+  })();
+  for await (const _ of runChunkedStream(pieces, { inputFormat: 'pcm_s16le', chunkSeconds, whisperOptions: {}, backend })) { /* no lines */ }
+  return received;
 }
 
 async function measure(name, description, action, validate) {
@@ -74,7 +93,7 @@ async function measure(name, description, action, validate) {
     rows.push(await measure('read_pcm', 'Read 5 min of mono 16 kHz PCM16 WAV', () => readPCM16(audio),
       value => assert.equal(value.length, 4800000)));
     rows.push(await measure('extract_pcm', 'Extract PCM from the same already compliant 5 min WAV', () => extractPCM16(audio),
-      value => assert.equal(value.length, 4800000), true));
+      value => assert.equal(value.length, 4800000)));
     rows.push(await measure('assign_speakers', 'Assign 1200 transcript lines over 120000 ordered speaker segments',
       () => assignSpeakersToTranscript(transcript, { segments }), value => assert.equal(value.length, transcript.length)));
     rows.push(await measure('merge_words', 'Merge 6000 words with maxCharsPerSegment=65536',
@@ -85,6 +104,15 @@ async function measure(name, description, action, validate) {
       value => assert.equal(value.reduce((count, line) => count + line.speech.split(' ').length, 0), words.length)));
     rows.push(await measure('vad_threshold', 'Compute the VAD median over 90000 frames',
       () => computeVadThreshold(frames), value => assert.ok(Number.isFinite(value))));
+    const pcm = fs.readFileSync(audio).subarray(44);
+    rows.push(await measure('chunk_stream', 'Split 5 min of PCM received in 20 ms pieces into 30 s chunks',
+      () => chunkAudio(pcm, 640, 30), value => assert.equal(value, pcm.length)));
+    const samples = readPCM16(audio);
+    rows.push(await measure('mfcc', 'Compute MFCCs for 5 min of audio in 20 ms frames',
+      () => computeMfcc(samples, 16000, 20), value => assert.equal(value.length, 15000)));
+    const points = frames.map((frame, index) => [frame.energy, Math.cos(index * 0.731)]);
+    rows.push(await measure('kmeans', 'Cluster 90000 two-dimensional points into 4 groups',
+      () => kmeans(points, 4), value => assert.equal(value.clusters.length, points.length)));
     const report = {
       node: process.version, platform: process.platform, arch: process.arch,
       cpu: os.cpus()[0]?.model, methodology: '2 warmups, 7 samples; median wall time; cached local WAV; GC before each sample',

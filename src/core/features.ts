@@ -1,65 +1,65 @@
 import { AUDIO_CONSTANTS, SPECTRAL_CONSTANTS } from "../config/constants";
+import { frameSize } from "./vad";
 
-/**
- * Lightweight MFCC extraction for speaker embeddings. Pure TypeScript, no native dependencies.
- */
+/** Lightweight MFCC extraction for speaker embeddings. Pure TypeScript, no native dependencies. */
 
-type MelBank = { start: number; peak: number; end: number }[];
+const { FFT_SIZE, MEL_FILTERS, COEFFICIENTS, WINDOW_MS } = SPECTRAL_CONSTANTS;
+const PRE_EMPHASIS = 0.97;
 
-function hzToMel(hz: number): number {
-  return 2595 * Math.log10(1 + hz / 700);
-}
+const hzToMel = (hz: number) => 2595 * Math.log10(1 + hz / 700);
+const melToHz = (mel: number) => 700 * (10 ** (mel / 2595) - 1);
 
-function melToHz(mel: number): number {
-  return 700 * (10 ** (mel / 2595) - 1);
-}
-
-function createMelBank(filters: number, fftSize: number, sampleRate: number): MelBank {
+/** Triangular mel filters as weights over consecutive FFT bins. */
+function createMelBank(sampleRate: number): { first: number; weights: Float64Array }[] {
   const maxMel = hzToMel(sampleRate / 2);
-  const points: number[] = [];
-  for (let i = 0; i < filters + 2; i++) {
-    const hz = melToHz((maxMel * i) / (filters + 1));
-    points.push(Math.floor(((fftSize + 1) * hz) / sampleRate));
-  }
-  const bank: MelBank = [];
-  for (let i = 0; i < filters; i++) bank.push({ start: points[i], peak: points[i + 1], end: points[i + 2] });
-  return bank;
+  const points = Array.from({ length: MEL_FILTERS + 2 }, (_, i) =>
+    Math.floor(((FFT_SIZE + 1) * melToHz((maxMel * i) / (MEL_FILTERS + 1))) / sampleRate));
+  return Array.from({ length: MEL_FILTERS }, (_, i) => {
+    const [first, peak, end] = points.slice(i, i + 3);
+    const weights = Float64Array.from({ length: end - first }, (_, offset) => {
+      const bin = first + offset;
+      return bin < peak ? offset / (peak - first) : (end - bin) / (end - peak);
+    });
+    return { first, weights };
+  });
 }
 
-/** In-place iterative radix-2 FFT over separate real/imaginary arrays. */
-function fft(re: Float64Array, im: Float64Array): void {
-  const n = re.length;
-  for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (i < j) {
-      [re[i], re[j]] = [re[j], re[i]];
-      [im[i], im[j]] = [im[j], im[i]];
+/** In-place radix-2 FFT of a fixed size over separate real/imaginary arrays, with precomputed tables. */
+function createFft(size: number): (re: Float64Array, im: Float64Array) => void {
+  const reversed = new Uint16Array(size);
+  for (let i = 1; i < size; i++) reversed[i] = (reversed[i >> 1] >> 1) | (i & 1 ? size >> 1 : 0);
+  const cos = Float64Array.from({ length: size / 2 }, (_, i) => Math.cos((2 * Math.PI * i) / size));
+  const sin = Float64Array.from({ length: size / 2 }, (_, i) => -Math.sin((2 * Math.PI * i) / size));
+
+  return (re, im) => {
+    for (let i = 0; i < size; i++) {
+      const j = reversed[i];
+      if (i >= j) continue;
+      const real = re[i];
+      const imaginary = im[i];
+      re[i] = re[j];
+      im[i] = im[j];
+      re[j] = real;
+      im[j] = imaginary;
     }
-  }
-  for (let size = 2; size <= n; size <<= 1) {
-    const angle = (-2 * Math.PI) / size;
-    const wr = Math.cos(angle);
-    const wi = Math.sin(angle);
-    for (let start = 0; start < n; start += size) {
-      let cr = 1;
-      let ci = 0;
-      for (let k = 0; k < size / 2; k++) {
-        const a = start + k;
-        const b = a + size / 2;
-        const tr = re[b] * cr - im[b] * ci;
-        const ti = re[b] * ci + im[b] * cr;
-        re[b] = re[a] - tr;
-        im[b] = im[a] - ti;
-        re[a] += tr;
-        im[a] += ti;
-        const next = cr * wr - ci * wi;
-        ci = cr * wi + ci * wr;
-        cr = next;
+    for (let half = 1; half < size; half *= 2) {
+      const stride = size / (2 * half);
+      for (let start = 0; start < size; start += 2 * half) {
+        for (let k = 0; k < half; k++) {
+          const a = start + k;
+          const b = a + half;
+          const wr = cos[k * stride];
+          const wi = sin[k * stride];
+          const tr = re[b] * wr - im[b] * wi;
+          const ti = re[b] * wi + im[b] * wr;
+          re[b] = re[a] - tr;
+          im[b] = im[a] - ti;
+          re[a] += tr;
+          im[a] += ti;
+        }
       }
     }
-  }
+  };
 }
 
 /**
@@ -71,44 +71,35 @@ export function computeMfcc(
   sampleRate: number = AUDIO_CONSTANTS.SAMPLE_RATE,
   hopMs: number = 20,
 ): Float64Array[] {
-  const hop = Math.floor((sampleRate * hopMs) / 1000);
-  if (!Number.isFinite(sampleRate) || !Number.isFinite(hopMs) || sampleRate <= 0 || hop < 1) {
-    throw new Error("sampleRate and frameMs must produce a positive frame size");
-  }
-  const { FFT_SIZE, MEL_FILTERS, COEFFICIENTS, WINDOW_MS } = SPECTRAL_CONSTANTS;
+  const hop = frameSize(sampleRate, hopMs);
   const windowSize = Math.min(FFT_SIZE, Math.max(hop, Math.floor((sampleRate * WINDOW_MS) / 1000)));
-  const hann = new Float64Array(windowSize);
-  for (let i = 0; i < windowSize; i++) hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (windowSize - 1 || 1));
-  const bank = createMelBank(MEL_FILTERS, FFT_SIZE, sampleRate);
-  const dct: Float64Array[] = [];
-  for (let c = 1; c <= COEFFICIENTS; c++) {
-    const row = new Float64Array(MEL_FILTERS);
-    for (let m = 0; m < MEL_FILTERS; m++) row[m] = Math.cos((Math.PI * c * (m + 0.5)) / MEL_FILTERS);
-    dct.push(row);
-  }
-
+  const hann = Float64Array.from({ length: windowSize }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (windowSize - 1 || 1)));
+  const bank = createMelBank(sampleRate);
+  const dct = Array.from({ length: COEFFICIENTS }, (_, c) =>
+    Float64Array.from({ length: MEL_FILTERS }, (_, m) => Math.cos((Math.PI * (c + 1) * (m + 0.5)) / MEL_FILTERS)));
+  const fft = createFft(FFT_SIZE);
   const re = new Float64Array(FFT_SIZE);
   const im = new Float64Array(FFT_SIZE);
-  const power = new Float64Array(FFT_SIZE / 2 + 1);
+  const power = [new Float64Array(FFT_SIZE / 2 + 1), new Float64Array(FFT_SIZE / 2 + 1)];
   const mel = new Float64Array(MEL_FILTERS);
-  const result: Float64Array[] = [];
-  // Frame count matches computeFrameEnergies so indices line up.
-  for (let offset = 0; offset + hop <= pcm.length; offset += hop) {
-    re.fill(0);
-    im.fill(0);
+
+  /** Window and pre-emphasize one frame; frames past the end stay silent. */
+  const load = (target: Float64Array, offset: number) => {
+    target.fill(0);
+    const length = Math.min(windowSize, pcm.length - offset);
     let previous = offset > 0 ? pcm[offset - 1] : 0;
-    for (let i = 0; i < windowSize && offset + i < pcm.length; i++) {
+    for (let i = 0; i < length; i++) {
       const sample = pcm[offset + i];
-      re[i] = (sample - 0.97 * previous) * hann[i]; // pre-emphasis
+      target[i] = (sample - PRE_EMPHASIS * previous) * hann[i];
       previous = sample;
     }
-    fft(re, im);
-    for (let k = 0; k < power.length; k++) power[k] = re[k] * re[k] + im[k] * im[k];
+  };
+
+  const toCoefficients = (spectrum: Float64Array): Float64Array => {
     for (let m = 0; m < MEL_FILTERS; m++) {
-      const { start, peak, end } = bank[m];
+      const { first, weights } = bank[m];
       let sum = 0;
-      for (let k = start; k < peak; k++) sum += power[k] * ((k - start) / (peak - start || 1));
-      for (let k = peak; k < end; k++) sum += power[k] * ((end - k) / (end - peak || 1));
+      for (let i = 0; i < weights.length; i++) sum += spectrum[first + i] * weights[i];
       mel[m] = Math.log(sum + 1e-10);
     }
     const coefficients = new Float64Array(COEFFICIENTS);
@@ -117,7 +108,23 @@ export function computeMfcc(
       for (let m = 0; m < MEL_FILTERS; m++) sum += dct[c][m] * mel[m];
       coefficients[c] = sum;
     }
-    result.push(coefficients);
+    return coefficients;
+  };
+
+  const frames = Math.floor(pcm.length / hop);
+  const result: Float64Array[] = [];
+  // The samples are real, so one complex FFT transforms two frames: one in each component.
+  for (let frame = 0; frame < frames; frame += 2) {
+    load(re, frame * hop);
+    load(im, (frame + 1) * hop);
+    fft(re, im);
+    for (let k = 0; k <= FFT_SIZE / 2; k++) {
+      const mirror = (FFT_SIZE - k) % FFT_SIZE;
+      power[0][k] = ((re[k] + re[mirror]) ** 2 + (im[k] - im[mirror]) ** 2) / 4;
+      power[1][k] = ((im[k] + im[mirror]) ** 2 + (re[k] - re[mirror]) ** 2) / 4;
+    }
+    result.push(toCoefficients(power[0]));
+    if (frame + 1 < frames) result.push(toCoefficients(power[1]));
   }
   return result;
 }

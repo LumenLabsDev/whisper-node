@@ -182,7 +182,7 @@ The value comes from whisper.cpp's diagnostic output. English-only (`.en`) model
 
 Processes receive literal argument arrays and a per-process working directory. Paths with spaces or shell metacharacters do not require manual quoting.
 
-Exported TypeScript types include `IOptions`, `IFlagTypes`, `IShellOptions`, `ITranscriptLine`, `ITranscriptionResult`, `ILanguageInfo`, `IStreamOptions`, `IStreamSegment`, `StreamSource`, `DiarizationOptions`, `DiarizationResult`, `DiarizationBackend`, `DiarizationBackendName`, `IWhisperServer`, `IWhisperServerOptions`, `ITranscribePCMOptions`, `IServerStreamOptions`, `IServerTranscription`, `IRuntimeConfig` and `ICleanupOptions`. `WhisperNodeError` and `ValidationError` are exported for `instanceof` checks; errors carry a `code` such as `MODEL_NOT_FOUND`, `NATIVE_NOT_FOUND`, `VC_RUNTIME_MISSING` or `SERVER_CLOSED`.
+Exported TypeScript types include `IOptions`, `IFlagTypes`, `IShellOptions`, `ITranscriptLine`, `ITranscriptionResult`, `ILanguageInfo`, `IStreamOptions`, `IStreamSegment`, `StreamSource`, `DiarizationOptions`, `DiarizationResult`, `DiarizationBackend`, `DiarizationBackendName`, `IWhisperServer`, `IWhisperServerOptions`, `ITranscribePCMOptions`, `IServerStreamOptions`, `IServerTranscription`, `IRuntimeConfig` and `ICleanupOptions`. `WhisperNodeError` and `ValidationError` are exported for `instanceof` checks; errors carry a `code` such as `MODEL_NOT_FOUND`, `NATIVE_NOT_FOUND`, `VC_RUNTIME_MISSING`, `ERR_FFMPEG_NOT_FOUND` or `SERVER_CLOSED`. When the library wraps another failure, the original error is in `cause`.
 
 ## Streaming transcription
 
@@ -303,7 +303,7 @@ const transcript = await whisper('ditado.wav', { modelName: 'base-q5_1', whisper
 | English-only | `tiny.en`, `base.en`, `small.en`, `medium.en` |
 | Quantized variants | Selected `q5_0`, `q5_1` and `q8_0` variants, such as `base.en-q8_0` and `large-v3-turbo-q5_0` |
 
-The complete name-to-file mapping is defined in [src/core/whisper.ts](src/core/whisper.ts). Choose a multilingual model for languages other than English.
+The complete name-to-file mapping is defined in [src/core/models.ts](src/core/models.ts). Choose a multilingual model for languages other than English.
 
 To use a model stored elsewhere:
 
@@ -412,7 +412,7 @@ The loader reads `whisper-node.config.json` or `whisper.config.json` from the cu
 }
 ```
 
-API values override corresponding configuration values; omitted settings retain their configured values or defaults. Configuration supports `modelName`, `modelPath`, `whisperOptions` and `shellOptions`. Pass `diarization` directly to `whisper()`. `createWhisperServer()` also uses the configured `modelName`/`modelPath`.
+API values override corresponding configuration values; omitted settings retain their configured values or defaults. The model is one setting: a `modelName` or `modelPath` in the call replaces whichever of the two is configured. Configuration supports `modelName`, `modelPath`, `whisperOptions` and `shellOptions`. Pass `diarization` directly to `whisper()`. `createWhisperServer()` also uses the configured `modelName`/`modelPath`.
 
 ### Runtime locations
 
@@ -610,6 +610,8 @@ These are synthetic component measurements on Windows x64, Node 24.21.0 and a Ry
 
 PCM reader time was effectively unchanged; its input scratch buffer is now capped at 256 KiB. Custom overlapping or unordered diarization segments retain their original first-match behavior.
 
+Since 1.1.0, chunking cost no longer grows with the number of pieces a live source sends: splitting 5 minutes of audio received in 20 ms pieces went from 1265 ms to 17 ms. `createWhisperServer()` also resolves sooner after the model loads, and `close()` no longer holds the process open for 5 seconds. See [Streaming and server overhead](docs/performance.md#streaming-and-server-overhead-after-110).
+
 See the [measurement report](docs/performance.md) and [raw results](docs/performance-results.json) for methodology and equivalence checks. To run the benchmark:
 
 ```sh
@@ -647,7 +649,12 @@ To adopt another native release, update the source/build tags, commit, artifact 
 
 ```text
 .github/             Issue and pull request templates
-src/                 Public API, CLI, configuration, transcription, server mode and diarization
+src/index.ts         Public API: file transcription and exports
+src/cli/             Model downloader
+src/config/          Defaults, configuration file and runtime locations
+src/core/            Models and flags, chunked streaming, server mode and diarization
+src/infra/           Native program lookup and execution
+src/utils/           Errors, validation, logging, transcripts and temporary files
 packages/            Internal runtime modules and native release lock
 lib/whisper.cpp/     Prepared native assets, sources and models
 examples/electron/   Offline dictation example for Electron (not published to npm)

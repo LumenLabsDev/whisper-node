@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { tmpRoot } from "../config/runtime";
+import { errorMessage } from "./errors";
 import { createLogger } from "./logger";
 
 const logger = createLogger("tempfiles");
@@ -60,7 +61,7 @@ export function cleanupTempFiles(options: ICleanupOptions = {}): string[] {
       fs.rmSync(target, { recursive: true, force: true, maxRetries: 2 });
       removed.push(target);
     } catch (error) {
-      logger.debug("Skipping temporary directory", { target, error: error instanceof Error ? error.message : error });
+      logger.debug("Skipping temporary directory", { target, error: errorMessage(error) });
     }
   }
   if (removed.length) logger.info("Removed stale temporary audio", { count: removed.length, dir });

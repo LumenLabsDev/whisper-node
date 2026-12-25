@@ -1,5 +1,5 @@
 import path from "node:path";
-import { isWav16kMono, convertToWav16kMono } from "../../packages/audio";
+import { convertToWav16kMono, isWav16kMono } from "../../packages/audio";
 
 /** Return a compliant input as-is, or create a sibling 16 kHz mono WAV. */
 export async function ensureWav16kMono(inputPath: string): Promise<string> {
@@ -10,5 +10,3 @@ export async function ensureWav16kMono(inputPath: string): Promise<string> {
   await convertToWav16kMono(normalized, outputPath);
   return outputPath;
 }
-
-export default ensureWav16kMono;

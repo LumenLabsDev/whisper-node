@@ -1,103 +1,81 @@
-import { convertToWav16kMono, readPCM16 } from "../../packages/audio";
 import fs from "fs";
 import path from "path";
+import { convertToWav16kMono, readPCM16 } from "../../packages/audio";
 import { DIARIZATION_CONSTANTS } from "../config/constants";
 import { createLogger } from "../utils/logger";
 import { makeTempDir } from "../utils/tempfiles";
 
-const logger = createLogger('vad');
+const logger = createLogger("vad");
 
+/** Interval in seconds with its log-energy. */
 export type Frame = { start: number; end: number; energy: number };
-export type VoicedFrame = Frame & { idx: number };
 
-/**
- * Extract 16 kHz mono PCM from an input audio file into memory.
- */
+/** Load audio as 16 kHz mono samples in [-1, 1], converting it with FFmpeg only when needed. */
 export async function extractPCM16(inputPath: string): Promise<Float32Array> {
-  logger.debug('Extracting PCM16 from audio file', { inputPath });
   try {
     return readPCM16(inputPath);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ERR_WAV_FORMAT") throw error;
   }
-  const tmpDir = makeTempDir("wh");
-  const tmp = path.join(tmpDir, "tmp.wav");
-
+  const directory = makeTempDir("wh");
   try {
-    await convertToWav16kMono(inputPath, tmp);
-    return readPCM16(tmp);
+    const converted = path.join(directory, "tmp.wav");
+    await convertToWav16kMono(inputPath, converted);
+    return readPCM16(converted);
   } finally {
-    try { fs.unlinkSync(tmp); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") logger.warn("Failed to remove temporary audio", { error });
-    }
-    try { fs.rmdirSync(tmpDir); } catch (error) {
-      logger.warn("Failed to remove temporary directory", { error });
+    try {
+      fs.rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
+    } catch (error) {
+      logger.warn("Failed to remove temporary audio", { directory, error });
     }
   }
 }
 
-/**
- * Compute per-frame log-energy features.
- */
-export function computeFrameEnergies(
-  pcm: Float32Array,
-  sampleRate: number,
-  frameMs: number,
-): Frame[] {
-  const hop = Math.floor((sampleRate * frameMs) / 1000);
-  if (!Number.isFinite(sampleRate) || !Number.isFinite(frameMs) || sampleRate <= 0 || hop < 1) {
-    throw new Error("sampleRate and frameMs must produce a positive frame size");
-  }
+/** Samples per frame. */
+export function frameSize(sampleRate: number, frameMs: number): number {
+  const size = Math.floor((sampleRate * frameMs) / 1000);
+  if (!Number.isFinite(size) || size < 1) throw new Error("sampleRate and frameMs must produce a positive frame size");
+  return size;
+}
+
+/** Log-energy of each complete frame. */
+export function computeFrameEnergies(pcm: Float32Array, sampleRate: number, frameMs: number): Frame[] {
+  const hop = frameSize(sampleRate, frameMs);
   const frames: Frame[] = [];
-  for (let i = 0; i + hop <= pcm.length; i += hop) {
+  for (let offset = 0; offset + hop <= pcm.length; offset += hop) {
     let sum = 0;
-    for (let j = 0; j < hop; j++) sum += pcm[i + j] * pcm[i + j];
-    const energy = Math.log10(DIARIZATION_CONSTANTS.MIN_ENERGY_OFFSET + sum / hop);
-    const t0 = i / sampleRate;
-    frames.push({ start: t0, end: t0 + frameMs / 1000, energy });
+    for (let i = offset; i < offset + hop; i++) sum += pcm[i] * pcm[i];
+    const start = offset / sampleRate;
+    frames.push({
+      start,
+      end: start + frameMs / 1000,
+      energy: Math.log10(DIARIZATION_CONSTANTS.MIN_ENERGY_OFFSET + sum / hop),
+    });
   }
   return frames;
 }
 
-export function median(xs: number[]): number {
-  const a = xs.slice().sort((x, y) => x - y);
-  const n = a.length;
-  return n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2;
+export function median(values: number[]): number {
+  return middleOf(values.slice().sort((a, b) => a - b));
 }
 
-/**
- * Compute VAD threshold as median(energy) * multiplier.
- */
+function middleOf(sorted: ArrayLike<number>): number {
+  const middle = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+/** Voice activity threshold: the median energy times `multiplier`. */
 export function computeVadThreshold(
   frames: Frame[],
   multiplier: number = DIARIZATION_CONSTANTS.DEFAULT_VAD_MULTIPLIER,
 ): number {
-  if (frames.length === 0) return Number.POSITIVE_INFINITY;
+  if (!frames.length) return Infinity;
   const energies = new Float64Array(frames.length);
   let hasNaN = false;
   for (let i = 0; i < frames.length; i++) {
     energies[i] = frames[i].energy;
     hasNaN ||= Number.isNaN(energies[i]);
   }
-  if (hasNaN) return median(Array.from(energies)) * multiplier;
-  energies.sort();
-  const middle = Math.floor(energies.length / 2);
-  const value = energies.length % 2 ? energies[middle] : (energies[middle - 1] + energies[middle]) / 2;
-  return value * multiplier;
+  // Typed arrays sort numerically and much faster, but place NaN differently.
+  return (hasNaN ? median(Array.from(energies)) : middleOf(energies.sort())) * multiplier;
 }
-
-/**
- * Filter frames by threshold and attach their original index.
- */
-export function filterVoicedFrames(
-  frames: Frame[],
-  threshold: number,
-): VoicedFrame[] {
-  const voiced: VoicedFrame[] = [];
-  for (let i = 0; i < frames.length; i++) {
-    if (frames[i].energy >= threshold) voiced.push({ ...frames[i], idx: i });
-  }
-  return voiced;
-}
-
-

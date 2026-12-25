@@ -1,47 +1,38 @@
-import { IFlagTypes } from "../core/whisper";
-import { IShellOptions } from "../infra/shell";
-import { DiarizationOptions } from "../core/diarization";
-import loadConfig from "./config";
-import { createLogger } from "../utils/logger";
+import type { DiarizationOptions } from "../core/diarization";
+import type { IFlagTypes } from "../core/flags";
+import type { IShellOptions } from "../infra/shell";
+import { IWhisperConfig, loadConfig } from "./config";
 
-const logger = createLogger('options');
-
-/**
- * Options for the top-level `whisper` API.
- */
+/** Options for `whisper` and `transcribe`. */
 export interface IOptions {
-  modelName?: string; // name of model stored in node_modules/whisper-node/lib/whisper.cpp/models
-  modelPath?: string; // custom path for model
+  /** Name of a model in the models directory. Mutually exclusive with `modelPath`. */
+  modelName?: string;
+  /** Path to a ggml model file. */
+  modelPath?: string;
   whisperOptions?: IFlagTypes;
   shellOptions?: IShellOptions;
-  diarization?: DiarizationOptions; // optional speaker diarization
+  /** Optional speaker diarization. */
+  diarization?: DiarizationOptions;
+}
+
+export type ModelSelection = Pick<IOptions, "modelName" | "modelPath">;
+
+/**
+ * Model chosen by the caller, otherwise the configured one. Name and path are taken from the same
+ * place: a `modelPath` argument replaces a configured `modelName` instead of conflicting with it.
+ */
+export function resolveModelSelection(options: ModelSelection, config: IWhisperConfig): ModelSelection {
+  const { modelName, modelPath } = (options.modelName ?? options.modelPath) != null ? options : config;
+  return { modelName, modelPath };
 }
 
 /** Merge configuration file values with call options. API values win. */
-export function resolveOptions(options?: IOptions): IOptions {
-  const cfg = loadConfig();
+export function resolveOptions(options: IOptions = {}): IOptions & Required<Pick<IOptions, "whisperOptions" | "shellOptions">> {
+  const config = loadConfig();
   return {
-    modelName: options?.modelName ?? cfg.modelName,
-    modelPath: options?.modelPath ?? cfg.modelPath,
-    whisperOptions: {
-      ...(cfg.whisperOptions || {}),
-      ...(options?.whisperOptions || {}),
-    },
-    shellOptions: {
-      ...(cfg.shellOptions || {}),
-      ...(options?.shellOptions || {}),
-    } as IShellOptions,
-    diarization: options?.diarization,
+    ...resolveModelSelection(options, config),
+    whisperOptions: { ...config.whisperOptions, ...options.whisperOptions },
+    shellOptions: { ...config.shellOptions, ...options.shellOptions },
+    diarization: options.diarization,
   };
-}
-
-/** Warn when tinydiarize is requested with a model that was not fine-tuned for it. */
-export function warnIfNotTinydiarizeModel(options: IOptions): void {
-  const model = `${options.modelName ?? ""} ${options.modelPath ?? ""}`;
-  if (!/tdrz/i.test(model)) {
-    logger.warn("The tinydiarize backend requires a tdrz model such as 'small.en-tdrz'; speaker turns may be missing", {
-      modelName: options.modelName,
-      modelPath: options.modelPath,
-    });
-  }
 }
